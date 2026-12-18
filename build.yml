@@ -16,6 +16,14 @@ jobs:
           SCRIPT="$(find . -name build-lut-dylibs.sh | head -n 1)"
           if [ -z "$SCRIPT" ]; then echo "::error::Upload the IndigoLUT folder first"; exit 1; fi
           bash "$SCRIPT"
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: IndigoLUT-dylibs
+          path: |
+            lut-dist/*.dylib
+            lut-dist/notes.md
+          if-no-files-found: error
       - name: Publish to Releases
         uses: softprops/action-gh-release@v2
         with:
@@ -24,4 +32,4 @@ jobs:
           body_path: lut-dist/notes.md
           files: lut-dist/*.dylib
           fail_on_unmatched_files: true
-          make_latest: false
+          make_latest: true
