@@ -1,5 +1,6 @@
-// Shared by IndigoLUT.m and IndigoLUTPreview.m: the embedded LUT and the draggable on-screen button.
-// Each file first defines LUT_BUTTON_CLASS (two loaded dylibs must not share a class name), LUT_KEY and LUT_ROW.
+// Shared by IndigoLUT.m, IndigoLUTPreview.m and IndigoLUTLog.m: the embedded LUT and the draggable on-screen button.
+// Each file first defines LUT_BUTTON_CLASS (two loaded dylibs must not share a class name), LUT_KEY and LUT_ROW, and may
+// define LUT_BUTTON_SETUP(button) to add to its button.
 #pragma once
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -90,6 +91,9 @@ static inline void lut_show_button(UIWindow *window) {
         g_button.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.4].CGColor;
         [g_button addTarget:g_button action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
         [g_button addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:g_button action:@selector(dragged:)]];
+#ifdef LUT_BUTTON_SETUP
+        LUT_BUTTON_SETUP(g_button);
+#endif
         NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:LUT_KEY @"Center"];
         g_button.center = saved ? CGPointFromString(saved)
                                 : CGPointMake(54, window.bounds.size.height * 0.42 + LUT_ROW * 52);
