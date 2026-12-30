@@ -28,6 +28,19 @@ static inline float lut_srgb_encode(float linear) {
     return linear <= 0.0031308f ? 12.92f * linear : 1.055f * powf(linear, 1 / 2.4f) - 0.055f;
 }
 
+// A finished photo (even with an HDR gain map below white) already passed through a camera S-curve (shadow toe +
+// contrast + highlight shoulder). Undo it before Apple Log so Log LUTs do not apply a second S-curve and crush shadows.
+// Anchored at 18% grey (0.18 -> 0.18); for HDR gain-map input, switches to tangent continuation at L = 1 (d = 0.70745).
+static inline float lut_display_to_scene(float d, bool hdr) {
+    if (d <= 0.0f) return d;
+    const float p = 1.4f, k = 41.0f / 9.0f;
+    const float dc = hdr ? 0.70745f : 0.985f;
+    if (d <= dc) return 0.18f * powf(k * d / (1.0f - d), 1.0f / p);
+    float l0 = 0.18f * powf(k * dc / (1.0f - dc), 1.0f / p);
+    float slope = l0 / (p * dc * (1.0f - dc));
+    return l0 + slope * (d - dc);
+}
+
 // HLG signal -> linear light relative to a photo's white (values above 1 are HDR). BT.2100 on a 1000-nit display, with
 // the 203-nit reference white of BT.2408.
 static inline void lut_hlg_to_linear(float v[3]) {

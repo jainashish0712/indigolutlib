@@ -15,7 +15,7 @@ static void check(BOOL ok, NSString *what) {
 
 static NSString *key(CFStringRef k) { return (__bridge NSString *)k; }
 
-// What the dylib should give for an sRGB colour: sRGB -> linear -> Rec.2020 -> Apple Log -> LUT -> look, done by hand.
+// What the dylib should give for an sRGB colour: sRGB -> linear -> Rec.2020 -> scene linear -> Apple Log -> LUT -> look.
 static void expected_look(const Lut3D *lut, LogLook look, const uint8_t srgb[3], float gain, int out[3]) {
     static const float m[3][3] = {{0.6274040f, 0.3292820f, 0.0433136f},
                                   {0.0690970f, 0.9195400f, 0.0113612f},
@@ -25,7 +25,9 @@ static void expected_look(const Lut3D *lut, LogLook look, const uint8_t srgb[3],
         float s = srgb[c] / 255.0f;
         linear[c] = s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
     }
-    for (int r = 0; r < 3; r++) rec2020[r] = m[r][0] * linear[0] + m[r][1] * linear[1] + m[r][2] * linear[2];
+    for (int r = 0; r < 3; r++) {
+        rec2020[r] = lut_display_to_scene(m[r][0] * linear[0] + m[r][1] * linear[1] + m[r][2] * linear[2], false);
+    }
     lut_log_pixel(lut, look, rec2020, gain, result);
     for (int c = 0; c < 3; c++) out[c] = (int)lroundf(result[c] * 255.0f);
 }
@@ -34,8 +36,9 @@ static void expected_srgb(const Lut3D *lut, const uint8_t srgb[3], float gain, i
     expected_look(lut, LogLookSRGB, srgb, gain, out);
 }
 
-static void expected_linear(const Lut3D *lut, float grey, int out[3]) {
-    float in[3] = {grey, grey, grey}, result[3];
+static void expected_linear(const Lut3D *lut, float grey, bool hdr, int out[3]) {
+    float v = lut_display_to_scene(grey, hdr);
+    float in[3] = {v, v, v}, result[3];
     lut_log_pixel(lut, LogLookSRGB, in, 1, result);
     for (int c = 0; c < 3; c++) out[c] = (int)lroundf(result[c] * 255.0f);
 }
@@ -220,17 +223,17 @@ static void test_hdr(const Lut3D *lut) {
         if (!image) return;
         printf("NOTE: brightest value from the gain map: %.2fx white (the test photo has 4x)\n", info.brightest);
         check(info.hdr && info.brightest > 2.5f, @"highlights above white reach the LUT");
-        int got[3], want[3], sdrWhite[3];
+        int got[3], want[3], sdrMid[3];
         pixel(image, W / 2, 0, got);
-        expected_linear(lut, 4, want);
-        const uint8_t white[3] = {255, 255, 255};
-        expected_srgb(lut, white, 1, sdrWhite);
-        printf("NOTE: 4x-white highlight came out %d,%d,%d; SDR white gives %d,%d,%d\n", got[0], got[1], got[2],
-               sdrWhite[0], sdrWhite[1], sdrWhite[2]);
-        check(got[1] >= sdrWhite[1] + 8, @"highlight is brighter than SDR white could be");
+        expected_linear(lut, 4, true, want);
+        const uint8_t grey[3] = {118, 118, 118};
+        expected_srgb(lut, grey, 1, sdrMid);
+        printf("NOTE: 4x-white highlight came out %d,%d,%d; SDR 18%% grey gives %d,%d,%d\n", got[0], got[1], got[2],
+               sdrMid[0], sdrMid[1], sdrMid[2]);
+        check(got[1] >= sdrMid[1] + 50, @"highlight is brighter than 18% grey");
         near(got, want, 10, @"top: 4x white through Apple Log + LUT");
         pixel(image, W / 2, H - 1, got);
-        expected_linear(lut, 0.18f, want);
+        expected_linear(lut, 0.18f, true, want);
         near(got, want, 8, @"bottom: 18% grey through Apple Log + LUT");
         CGImageRelease(image);
     } else {
@@ -286,7 +289,9 @@ static void test_looks(const Lut3D *lut) {
                                                {0.0163916f, 0.0880132f, 0.8955950f}};
             float linear[3], in[3], hlg[3];
             for (int c = 0; c < 3; c++) linear[c] = powf((srgb[c] + 0.055f) / 1.055f, 2.4f);
-            for (int r = 0; r < 3; r++) in[r] = to2020[r][0] * linear[0] + to2020[r][1] * linear[1] + to2020[r][2] * linear[2];
+            for (int r = 0; r < 3; r++) {
+                in[r] = lut_display_to_scene(to2020[r][0] * linear[0] + to2020[r][1] * linear[1] + to2020[r][2] * linear[2], false);
+            }
             lut_log_pixel(lut, LogLookHLG, in, 1, hlg);
             int got[3], want[3];
             for (int r = 0; r < 3; r++) {
@@ -315,7 +320,7 @@ static void test_looks(const Lut3D *lut) {
                                                                                     kCGBitmapByteOrder16Little);
         CGContextDrawImage(context, CGRectMake(0, 0, W, H), decoded);
         const __fp16 *top = (const __fp16 *)CGBitmapContextGetData(context) + (W / 2) * 4;
-        float in[3] = {4, 4, 4}, want[3];
+        float v = lut_display_to_scene(4, true), in[3] = {v, v, v}, want[3];
         lut_log_pixel(lut, LogLookHLG, in, 1, want);
         printf("NOTE: HLG look highlight decodes to %.2f %.2f %.2f x white, expected %.2f %.2f %.2f\n", (float)top[0],
                (float)top[1], (float)top[2], want[0], want[1], want[2]);

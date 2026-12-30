@@ -192,7 +192,8 @@ static id hook_fromImage(id self, SEL _cmd, UIImage *image) {
         LogInfo info = {false, 0, 0};
         __attribute__((objc_precise_lifetime)) IndigoLogTable *table = current_table();  // see convert_photo
         LogLook look = table.look == LogLookHLG ? LogLook709 : table.look;
-        CGImageRef pixels = log_render(table.lut, look, image.CGImage, kSteps[atomic_load(&g_step)], &info.brightest);
+        CGImageRef pixels = log_render(table.lut, look, image.CGImage, kSteps[atomic_load(&g_step)], true, false,
+                                       &info.brightest);
         if (pixels) {
             converted = [UIImage imageWithCGImage:pixels scale:image.scale orientation:image.imageOrientation];
             CGImageRelease(pixels);

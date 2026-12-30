@@ -75,8 +75,10 @@ static inline CGImageRef log_decode(CGImageSourceRef source, bool *hdr) {
 // The picture through Apple Log + the LUT + the look. 8-bit, tagged sRGB or Display P3 to match the look; for the HLG look
 // 16-bit linear Rec.2020 if anything is brighter than white, else 8-bit Display P3. CPU on purpose: iOS refuses GPU work
 // from an app in the background, and a photo may finish there. Works in strips of rows so memory stays small. NULL if
-// any step failed.
-static inline CGImageRef log_render(const Lut3D *lut, LogLook look, CGImageRef source, float ev, float *brightest) {
+// any step failed. Set `displayReferred` for finished photos/UIImages (false for linear RAW); `hdrSource` when expanded
+// via an HDR gain map so highlights above white continue smoothly.
+static inline CGImageRef log_render(const Lut3D *lut, LogLook look, CGImageRef source, float ev,
+                                    bool displayReferred, bool hdrSource, float *brightest) {
     if (!lut || !source) return NULL;
     CGColorSpaceRef sourceSpace = CGImageGetColorSpace(source);
     if (sourceSpace && CGColorSpaceUsesITUR_2100TF(sourceSpace)) return NULL;  // HLG/PQ: white level unknown
@@ -120,6 +122,9 @@ static inline CGImageRef log_render(const Lut3D *lut, LogLook look, CGImageRef s
                 for (size_t x = 0; x < width; x++, in += 4) {
                     float rgb[3] = {in[0], in[1], in[2]}, result[3];
                     peak = fmaxf(peak, fmaxf(rgb[0], fmaxf(rgb[1], rgb[2])));
+                    if (displayReferred) {
+                        for (int c = 0; c < 3; c++) rgb[c] = lut_display_to_scene(rgb[c], hdrSource);
+                    }
                     lut_log_pixel(lut, look, rgb, gain, result);
                     if (hdrOut) {
                         top = fmaxf(top, fmaxf(result[0], fmaxf(result[1], result[2])));
@@ -205,14 +210,14 @@ static inline NSData *log_encode_photo(const Lut3D *lut, LogLook look, CGImageSo
     // The HDR output costs as much memory again as the HDR decode, so very large photos are saved as the 709 look.
     if (look == LogLookHLG && log_megapixels(source) > kLogHDRMaxMegapixels) look = LogLook709;
     CGImageRef original = log_decode(source, &result.hdr);
-    CGImageRef image = log_render(lut, look, original, ev, &result.brightest);
+    CGImageRef image = log_render(lut, look, original, ev, true, result.hdr, &result.brightest);
     CGImageRelease(original);
     // Nothing brighter than white, or the HDR step did not work (it may not in the background): use the plain picture.
     if (result.hdr && !(image && result.brightest > 1.01f)) {
         CGImageRelease(image);
         result.hdr = false;
         original = log_decode_sdr(source);
-        image = log_render(lut, look, original, ev, &result.brightest);
+        image = log_render(lut, look, original, ev, true, false, &result.brightest);
         CGImageRelease(original);
     }
     if (!image) {

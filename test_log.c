@@ -97,6 +97,17 @@ int main(int argc, char **argv) {
     float reference[3] = {0.75f, 0.75f, 0.75f};
     lut_hlg_to_linear(reference);
     check(fabsf(reference[1] - 1) < 2e-3f, "HLG 75% is the photo's white (BT.2408)", reference[1], 1);
+
+    // Display-to-scene inverse S-curve: preserves 0 and 18% grey, lifts crushed shadows, stays finite & smooth in HDR.
+    check(fabsf(lut_display_to_scene(0, false)) < 1e-6f, "display_to_scene(0) is 0", lut_display_to_scene(0, false), 0);
+    check(fabsf(lut_display_to_scene(-0.02f, false) + 0.02f) < 1e-6f, "negative input stays finite", lut_display_to_scene(-0.02f, false), -0.02f);
+    check(fabsf(lut_display_to_scene(0.18f, false) - 0.18f) < 1e-5f, "18% grey anchor (SDR)", lut_display_to_scene(0.18f, false), 0.18f);
+    check(fabsf(lut_display_to_scene(0.18f, true) - 0.18f) < 1e-5f, "18% grey anchor (HDR)", lut_display_to_scene(0.18f, true), 0.18f);
+    float shadowLift = lut_display_to_scene(0.007f, false);
+    check(shadowLift > 0.012f && shadowLift < 0.03f, "crushed shadow 0.007 lifts above Apple Log floor", shadowLift, 0.015f);
+    check(isfinite(lut_display_to_scene(1.0f, false)) && lut_display_to_scene(1.0f, false) > 10.0f, "SDR white reaches highlight headroom", lut_display_to_scene(1.0f, false), 18.2f);
+    check(fabsf(lut_display_to_scene(0.70745f, true) - 1.0f) < 1e-3f, "HDR join at L=1", lut_display_to_scene(0.70745f, true), 1.0f);
+    check(lut_display_to_scene(4.0f, true) > 10.0f, "HDR 4x white stays bright", lut_display_to_scene(4.0f, true), 12.3f);
     lut_free(&lut);
     printf("%s\n", failures ? "FAILED" : "PASSED");
     return failures ? 1 : 0;

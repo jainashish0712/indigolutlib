@@ -69,7 +69,7 @@ static inline float raw_match_ev(CGImageRef developed, NSData *reference) {
     float target = raw_median(shown);
     CGImageRelease(shown);
     if (source) CFRelease(source);
-    if (!(target > 0.001f)) target = kRawMiddle;
+    target = target > 0.001f ? lut_display_to_scene(target, false) : kRawMiddle;
     float have = raw_median(developed);
     return have > 0 ? fminf(fmaxf(log2f(target / have), -3), 7) : 0;
 }
@@ -104,7 +104,7 @@ static inline NSData *raw_encode_photo(const Lut3D *lut, LogLook look, NSData *d
     LogInfo result = {false, 0, 0};
     CGImageRef developed = raw_develop(dng);
     float match = developed ? raw_match_ev(developed, reference) : 0;
-    CGImageRef image = log_render(lut, look, developed, ev + match, &result.brightest);
+    CGImageRef image = log_render(lut, look, developed, ev + match, false, false, &result.brightest);
     CGImageRelease(developed);
     result.hdr = image && CGImageGetBitsPerComponent(image) > 8;
     NSData *jpeg = image ? log_write(image, raw_properties(dng), CFSTR("public.jpeg"), look) : nil;
