@@ -1,17 +1,28 @@
 // IndigoLUTLog.dylib: while the on-screen "LOG" button is on, photos are saved with the ORIGINAL Apple Log LUT
 // (LUT-log.cube), fed the way the Blackmagic Camera app feeds it: picture -> linear -> Rec.2020 -> Apple Log -> LUT.
-// When the photo has an HDR gain map, the HDR version goes in, so highlights roll off instead of clipping. The saved
-// photo is SDR. Long-press the button to change the exposure that goes into the LUT.
+// When the photo has an HDR gain map, the HDR version goes in, so highlights roll off instead of clipping. A fast flick
+// up while LOG is on goes to the next "look" (how the LUT's output is shown, see lut_log.h); only the HLG look saves an
+// HDR photo. Long-press the button to change the exposure that goes into the LUT.
+//
+// More Apple Log LUTs can be added on the phone: long-press LOG while it is off to pick .cube files in the Files picker
+// (copied to Documents/IndigoLUTs/). They come after the looks in the flick order.
 //
 // Separate from IndigoLUT.dylib on purpose. While that dylib's LUT button is on, this one stands aside, so no photo
 // gets two LUTs. Same save hooks: if anything goes wrong, Photos gets the original.
 #import <UIKit/UIKit.h>
 static void log_button_setup(UIButton *button);
+static BOOL log_flick_up(void);
 #define LUT_BUTTON_CLASS IndigoLUTLogButton
 #define LUT_KEY @"IndigoLUTLog"
 #define LUT_ROW 2
 #define LUT_BUTTON_SETUP(button) log_button_setup(button)
+#define LUT_BUTTON_FLICK_UP() log_flick_up()
+#define LUT_PICK_CLASS IndigoLUTLogPicker
+#define LUT_WORD @"LOG"
+#define LUT_FILES_ONLY 0
 #import "LUTShared.h"
+#import "lut_list.h"
+#import "lut_choose.h"
 #import "lut_log_photo.h"
 #import "lut_photo.h"  // lut_is_photo_type
 #import <Photos/Photos.h>
@@ -42,7 +53,27 @@ static bool old_lut_on(void) {
     return isOn && isOn();
 }
 
-static bool log_active(void) { return atomic_load(&g_on) && !old_lut_on(); }
+// IndigoLUT.dylib may still be converting a photo when its button is switched off, and then hands over a converted one,
+// so LOG also stands aside for 5 seconds after that.
+static _Atomic(double) g_lut_off_at;
+
+static bool log_active(void) {
+    return atomic_load(&g_on) && !old_lut_on() && CFAbsoluteTimeGetCurrent() - atomic_load(&g_lut_off_at) > 5;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Which LUT: the built-in one, or one the user added (see lut_list.h)
+// ---------------------------------------------------------------------------------------------------------------------
+
+static NSArray<IndigoLogTable *> *lut_built_ins(void) {
+    static NSArray<IndigoLogTable *> *tables;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ tables = lut_list_built_ins(lut_shared()); });
+    return tables;
+}
+
+// Fast flick up while LOG is on: the next LUT. Otherwise the flick just moves the button.
+static BOOL log_flick_up(void) { return log_active() && lut_choose_next(); }
 
 static void note_result(BOOL ok, NSString *what, LogInfo info) {
     atomic_store(&g_error, !ok);
@@ -68,7 +99,9 @@ static NSData *convert_photo(NSData *data, NSString *what) {
         CFStringRef type = source ? CGImageSourceGetType(source) : NULL;
         if (lut_is_photo_type(type)) {
             LogInfo info = {false, 0, 0};
-            result = log_encode_photo(lut_shared(), source, kSteps[atomic_load(&g_step)], &info);
+            // Precise lifetime: table.lut points into the object, and a flick meanwhile must not free it.
+            __attribute__((objc_precise_lifetime)) IndigoLogTable *table = current_table();
+            result = log_encode_photo(table.lut, table.look, source, kSteps[atomic_load(&g_step)], &info);
             if (result && old_lut_on()) {
                 result = nil;  // LUT was switched on during the conversion; IndigoLUT.dylib converts this photo instead
                 LOG("LOG: LUT was switched on meanwhile, so this photo was left to LUT");
@@ -150,14 +183,16 @@ static id hook_fromFile(id self, SEL _cmd, NSURL *url) {
     return request;
 }
 
-// A UIImage carries no gain map, so this path is always SDR.
+// A UIImage carries no gain map, so this path is always SDR: the HLG look is saved as the 709 look here.
 static id (*orig_fromImage)(id, SEL, UIImage *);
 static id hook_fromImage(id self, SEL _cmd, UIImage *image) {
     UIImage *converted = nil;
     if (image && log_active() && !g_nested) {
         CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
         LogInfo info = {false, 0, 0};
-        CGImageRef pixels = log_render(lut_shared(), image.CGImage, kSteps[atomic_load(&g_step)], &info.brightest);
+        __attribute__((objc_precise_lifetime)) IndigoLogTable *table = current_table();  // see convert_photo
+        LogLook look = table.look == LogLookHLG ? LogLook709 : table.look;
+        CGImageRef pixels = log_render(table.lut, look, image.CGImage, kSteps[atomic_load(&g_step)], &info.brightest);
         if (pixels) {
             converted = [UIImage imageWithCGImage:pixels scale:image.scale orientation:image.imageOrientation];
             CGImageRelease(pixels);
@@ -190,11 +225,15 @@ static BOOL hook_performChangesAndWait(id self, SEL _cmd, dispatch_block_t chang
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Button: tap = on/off, long-press = next exposure step
+// Button: tap = on/off. While on: long-press = next exposure step, flick up = next LUT. While off: long-press = add LUTs
 // ---------------------------------------------------------------------------------------------------------------------
 
 static NSString *lut_button_title(UIColor **color) {
     UIColor *orange = [UIColor colorWithRed:0.6 green:0.35 blue:0 alpha:1];
+    if (g_flash) {
+        *color = [UIColor colorWithRed:0 green:0.25 blue:0.6 alpha:1];
+        return g_flash;
+    }
     if (!atomic_load(&g_on)) {
         *color = UIColor.blackColor;
         return @"LOG OFF";
@@ -203,19 +242,23 @@ static NSString *lut_button_title(UIColor **color) {
         *color = orange;
         return @"LOG: LUT on";
     }
-    if (atomic_load(&g_error) || !lut_shared()) {
+    if (atomic_load(&g_error) || !current_table()) {
         *color = UIColor.redColor;
         return @"LOG ERR";
     }
-    int count = atomic_load(&g_converted);
-    if (!count && (g_skipped || atomic_load(&g_library_changes))) {
+    BOOL converted = atomic_load(&g_converted) > 0;
+    if (!converted && (g_skipped || atomic_load(&g_library_changes))) {
         *color = orange;
         return [NSString stringWithFormat:@"LOG ? %@", g_skipped ?: @"save"];
     }
     *color = [UIColor colorWithRed:0 green:0.45 blue:0.2 alpha:1];
     NSString *exposure = kStepNames[atomic_load(&g_step)];
-    if (!count) return [NSString stringWithFormat:@"LOG ON%@", exposure];
-    return [NSString stringWithFormat:@"LOG · %d %@%@", count, atomic_load(&g_last_hdr) ? @"HDR" : @"SDR", exposure];
+    // The button is 46 points wide: built-in looks have short names; a file's name only flashes when it is picked.
+    IndigoLogTable *table = current_table();
+    BOOL file = lut_list_is_cube(table.name);
+    if (!converted) return [NSString stringWithFormat:@"LOG %@%@", file ? @"ON" : table.title, exposure];
+    return [NSString stringWithFormat:@"%@ %@%@", file ? @"LOG" : table.title, atomic_load(&g_last_hdr) ? @"HDR" : @"SDR",
+                                      exposure];
 }
 
 static void lut_button_tapped(void) {
@@ -227,25 +270,18 @@ static void lut_button_tapped(void) {
     [NSUserDefaults.standardUserDefaults setBool:on forKey:LUT_KEY @"On"];
 }
 
-@interface IndigoLUTLogPress : NSObject
-@end
-
-@implementation IndigoLUTLogPress
-- (void)pressed:(UILongPressGestureRecognizer *)press {
-    if (press.state != UIGestureRecognizerStateBegan || !log_active()) return;  // only when the change can be seen
-    int step = (atomic_load(&g_step) + 1) % kStepCount;
-    atomic_store(&g_step, step);
-    [NSUserDefaults.standardUserDefaults setInteger:step forKey:LUT_KEY @"Exposure"];
-    lut_refresh_button();
+static void lut_long_press(UIView *view) {
+    if (!atomic_load(&g_on)) {
+        lut_pick_from(view);
+    } else if (log_active()) {  // only when the change can be seen
+        int step = (atomic_load(&g_step) + 1) % kStepCount;
+        atomic_store(&g_step, step);
+        [NSUserDefaults.standardUserDefaults setInteger:step forKey:LUT_KEY @"Exposure"];
+        lut_refresh_button();
+    }
 }
-@end
 
-static void log_button_setup(UIButton *button) {
-    static IndigoLUTLogPress *target;  // a gesture recogniser does not keep its target alive
-    target = [IndigoLUTLogPress new];
-    button.titleLabel.minimumScaleFactor = 0.5;  // "LOG · 12 HDR +½" shrinks to fit instead of being cut off
-    [button addGestureRecognizer:[[UILongPressGestureRecognizer alloc] initWithTarget:target action:@selector(pressed:)]];
-}
+static void log_button_setup(UIButton *button) { lut_choose_setup(button); }
 
 __attribute__((constructor)) static void indigo_lut_log_init(void) {
     @autoreleasepool {
@@ -267,6 +303,7 @@ __attribute__((constructor)) static void indigo_lut_log_init(void) {
         [NSNotificationCenter.defaultCenter addObserverForName:LUT_CHANGED_NOTE object:nil queue:nil
                                                     usingBlock:^(NSNotification *note) {
             (void)note;
+            if (!old_lut_on()) atomic_store(&g_lut_off_at, CFAbsoluteTimeGetCurrent());
             lut_refresh_button();
         }];
         LOG("LOG save hooks installed, LOG is %@", atomic_load(&g_on) ? @"ON" : @"OFF");

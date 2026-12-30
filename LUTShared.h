@@ -1,6 +1,7 @@
-// Shared by IndigoLUT.m, IndigoLUTPreview.m and IndigoLUTLog.m: the embedded LUT and the draggable on-screen button.
+// Shared by IndigoLUT.m, IndigoLUTPreview.m, IndigoLUTLog.m and IndigoLUTRaw.m: the embedded LUT and the draggable on-screen button.
 // Each file first defines LUT_BUTTON_CLASS (two loaded dylibs must not share a class name), LUT_KEY and LUT_ROW, and may
-// define LUT_BUTTON_SETUP(button) to add to its button.
+// define LUT_BUTTON_SETUP(button) to add to its button and LUT_BUTTON_FLICK_UP() for a fast upward flick (return YES
+// if it was used, so the button goes back to where it was).
 #pragma once
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -11,7 +12,8 @@
 #import "lut_core.h"
 
 #define LOG(fmt, ...) NSLog(@"[IndigoLUT] " fmt, ##__VA_ARGS__)
-#define LUT_CHANGED_NOTE @"IndigoLUTChanged"
+#define LUT_CHANGED_NOTE @"IndigoLUTChanged"  // the LUT button was tapped
+#define LUT_PICKED_NOTE @"IndigoLUTPicked"    // another LUT was chosen
 
 // The original is stored before the swap: another thread may enter the hook the moment it is installed.
 static inline BOOL lut_hook(Class cls, SEL sel, IMP hook, IMP *orig) {
@@ -64,17 +66,29 @@ static inline CGPoint lut_clamp(CGPoint center, CGSize size, CGRect area) {
                        MIN(MAX(center.y, halfH), MAX(area.size.height - halfH, halfH)));
 }
 
-@implementation LUT_BUTTON_CLASS
+enum { kLutFlickSpeed = 800 };  // points per second upward; slower drags just move the button
+
+@implementation LUT_BUTTON_CLASS {
+    CGPoint _dragStart;
+}
 - (void)tapped {
     lut_button_tapped();
     lut_refresh_button();
 }
 - (void)dragged:(UIPanGestureRecognizer *)pan {
+    if (pan.state == UIGestureRecognizerStateBegan) _dragStart = self.center;
     CGPoint move = [pan translationInView:self.superview];
     [pan setTranslation:CGPointZero inView:self.superview];
     self.center = lut_clamp(CGPointMake(self.center.x + move.x, self.center.y + move.y), self.bounds.size, self.superview.bounds);
     if (pan.state == UIGestureRecognizerStateEnded) {
-        [NSUserDefaults.standardUserDefaults setObject:NSStringFromCGPoint(self.center) forKey:LUT_KEY @"Center"];
+#ifdef LUT_BUTTON_FLICK_UP
+        CGPoint speed = [pan velocityInView:self.superview];
+        if (speed.y < -kLutFlickSpeed && -speed.y > 2 * fabs(speed.x) && LUT_BUTTON_FLICK_UP()) {
+            self.center = _dragStart;
+            return;
+        }
+#endif
+        [NSUserDefaults.standardUserDefaults setObject:NSStringFromCGPoint(self.center) forKey:LUT_KEY @"Position"];
     }
 }
 @end
@@ -83,10 +97,11 @@ static inline void lut_show_button(UIWindow *window) {
     if (!window || window.windowLevel != UIWindowLevelNormal) return;  // not keyboards or alerts
     if (!g_button) {
         g_button = [LUT_BUTTON_CLASS buttonWithType:UIButtonTypeCustom];
-        g_button.frame = CGRectMake(0, 0, 92, 44);
-        g_button.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightSemibold];
+        g_button.frame = CGRectMake(0, 0, 46, 22);
+        g_button.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:7 weight:UIFontWeightSemibold];
         g_button.titleLabel.adjustsFontSizeToFitWidth = YES;
-        g_button.layer.cornerRadius = 10;
+        g_button.titleLabel.minimumScaleFactor = 0.5;  // long titles shrink to fit instead of being cut off
+        g_button.layer.cornerRadius = 5;
         g_button.layer.borderWidth = 0.5;
         g_button.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.4].CGColor;
         [g_button addTarget:g_button action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
@@ -94,9 +109,10 @@ static inline void lut_show_button(UIWindow *window) {
 #ifdef LUT_BUTTON_SETUP
         LUT_BUTTON_SETUP(g_button);
 #endif
-        NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:LUT_KEY @"Center"];
+        // New key: positions saved for the old, bigger buttons are not used. 100 points = 300 pixels on a 3x screen.
+        NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:LUT_KEY @"Position"];
         g_button.center = saved ? CGPointFromString(saved)
-                                : CGPointMake(54, window.bounds.size.height * 0.42 + LUT_ROW * 52);
+                                : CGPointMake(31, window.bounds.size.height * 0.42 + 100 + LUT_ROW * 26);
         lut_refresh_button();
     }
     if (g_button.superview != window) [window addSubview:g_button];

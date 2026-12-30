@@ -3,10 +3,27 @@
 // Indigo's JPEG is a finished SDR picture plus an HDR gain map. Re-saving only the SDR picture removes the HDR and
 // keeps all of Indigo's processing. This happens where the app hands the photo to iOS Photos, so no Indigo internals
 // are touched. If anything goes wrong, Photos gets the original.
+//
+// More LUTs for normal photos (not Apple Log ones) can be added on the phone: long-press LUT while it is off to pick
+// .cube files in the Files picker. A fast flick up while LUT is on goes to the next one. Without added files the built-in
+// LUT.cube is used.
+#import <UIKit/UIKit.h>
+static void lut_save_setup(UIButton *button);
+static BOOL lut_save_flick_up(void);
 #define LUT_BUTTON_CLASS IndigoLUTSaveButton
 #define LUT_KEY @"IndigoLUTSave"
 #define LUT_ROW 0
+#define LUT_BUTTON_SETUP(button) lut_save_setup(button)
+#define LUT_BUTTON_FLICK_UP() lut_save_flick_up()
+#define LUT_TABLE_CLASS IndigoPhotoTable
+#define LUT_LIST_FOLDER @"IndigoPhotoLUTs"
+#define LUT_LIST_FOR_PHOTOS 1
+#define LUT_PICK_CLASS IndigoLUTSavePicker
+#define LUT_WORD @"LUT"
+#define LUT_FILES_ONLY 1
 #import "LUTShared.h"
+#import "lut_list.h"
+#import "lut_choose.h"
 #import "lut_photo.h"
 #import <Photos/Photos.h>
 #import <sys/xattr.h>
@@ -23,6 +40,16 @@ static _Thread_local BOOL g_nested = NO;  // one Photos call may be built on ano
 // Read by IndigoLUTPreview.dylib, so the preview never shows a look that will not be saved.
 __attribute__((visibility("default"))) bool IndigoLUTIsOn(void);
 bool IndigoLUTIsOn(void) { return atomic_load(&g_on); }
+
+static NSArray<IndigoPhotoTable *> *lut_built_ins(void) {
+    static NSArray<IndigoPhotoTable *> *tables;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        IndigoPhotoTable *cube = [[IndigoPhotoTable alloc] initBuiltIn:lut_shared() look:LogLookSRGB];
+        tables = cube ? @[cube] : @[];
+    });
+    return tables;
+}
 
 static void note_result(BOOL ok, NSString *what) {
     atomic_store(&g_error, !ok);
@@ -43,7 +70,9 @@ static NSData *convert_photo(NSData *data, NSString *what) {
         CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
         CFStringRef type = source ? CGImageSourceGetType(source) : NULL;
         if (lut_is_photo_type(type)) {
-            result = lut_encode_photo(lut_shared(), source);
+            // Precise lifetime: table.lut points into the object, and a flick meanwhile must not free it.
+            __attribute__((objc_precise_lifetime)) IndigoPhotoTable *table = current_table();
+            result = lut_encode_photo(table.lut, source);
             note_result(result != nil, what);
         } else {
             NSString *skipped = type ? [(__bridge NSString *)type componentsSeparatedByString:@"."].lastObject : @"unknown";
@@ -124,7 +153,8 @@ static id (*orig_fromImage)(id, SEL, UIImage *);
 static id hook_fromImage(id self, SEL _cmd, UIImage *image) {
     UIImage *converted = nil;
     if (image && atomic_load(&g_on) && !g_nested) {
-        CGImageRef pixels = lut_create_image(lut_shared(), image.CGImage);
+        __attribute__((objc_precise_lifetime)) IndigoPhotoTable *table = current_table();  // see convert_photo
+        CGImageRef pixels = lut_create_image(table.lut, image.CGImage);
         if (pixels) {
             converted = [UIImage imageWithCGImage:pixels scale:image.scale orientation:image.imageOrientation];
             CGImageRelease(pixels);
@@ -151,15 +181,27 @@ static BOOL hook_performChangesAndWait(id self, SEL _cmd, dispatch_block_t chang
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Button
+// Button: tap = on/off. While on: flick up = next LUT. While off: long-press = add LUTs
 // ---------------------------------------------------------------------------------------------------------------------
 
+static void lut_long_press(UIView *view) {
+    if (!atomic_load(&g_on)) lut_pick_from(view);
+}
+
+static void lut_save_setup(UIButton *button) { lut_choose_setup(button); }
+
+static BOOL lut_save_flick_up(void) { return atomic_load(&g_on) && lut_choose_next(); }  // off: the flick moves the button
+
 static NSString *lut_button_title(UIColor **color) {
+    if (g_flash) {
+        *color = [UIColor colorWithRed:0 green:0.25 blue:0.6 alpha:1];
+        return g_flash;
+    }
     if (!atomic_load(&g_on)) {
         *color = UIColor.blackColor;
         return @"LUT OFF";
     }
-    if (atomic_load(&g_error) || !lut_shared()) {
+    if (atomic_load(&g_error) || !current_table()) {
         *color = UIColor.redColor;
         return @"LUT ERR";
     }
@@ -169,7 +211,9 @@ static NSString *lut_button_title(UIColor **color) {
         return [NSString stringWithFormat:@"LUT ? %@", g_skipped ?: @"save"];
     }
     *color = [UIColor colorWithRed:0 green:0.45 blue:0.2 alpha:1];
-    return count ? [NSString stringWithFormat:@"LUT ON · %d", count] : @"LUT ON";
+    // "LUT 3" is the third added file in name order; "LUT ON" is the built-in LUT.cube.
+    NSUInteger at = [lut_list_names(lut_list_folder()) indexOfObject:current_table().name];
+    return at == NSNotFound ? @"LUT ON" : [NSString stringWithFormat:@"LUT %lu", (unsigned long)at + 1];
 }
 
 static void lut_button_tapped(void) {

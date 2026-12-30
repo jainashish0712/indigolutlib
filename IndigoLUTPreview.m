@@ -5,7 +5,11 @@
 #define LUT_BUTTON_CLASS IndigoLUTPreviewButton
 #define LUT_KEY @"IndigoLUTPreview"
 #define LUT_ROW 1
+#define LUT_TABLE_CLASS IndigoViewTable  // for reading the LUT chosen on the LUT button
+#define LUT_LIST_FOLDER @"IndigoPhotoLUTs"
+#define LUT_LIST_FOR_PHOTOS 1
 #import "LUTShared.h"
+#import "lut_list.h"
 #import "lut_gpu.h"
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
@@ -48,17 +52,26 @@ static id<MTLTexture> g_copy;
 static id<MTLRenderPipelineState> g_pipeline;
 static MTLPixelFormat g_pipelineFormat = MTLPixelFormatInvalid;
 static BOOL g_preparing;
+static int g_lutVersion;  // goes up when another LUT is chosen
 
 // Compiles off the render thread, so the viewfinder does not stall. Frames pass through unchanged until it is ready.
 static void prepare(id<MTLDevice> device, MTLPixelFormat format) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil;
-        id<MTLTexture> lutTexture = lut_make_texture(device, lut_shared());
+        int version;
+        @synchronized (kLutShader) {
+            version = g_lutVersion;
+        }
+        // The LUT chosen on the LUT button, else LUT.cube.
+        NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"IndigoLUTSaveTable"];
+        __attribute__((objc_precise_lifetime)) IndigoViewTable *chosen = lut_list_chosen(lut_list_folder(), saved);
+        id<MTLTexture> lutTexture = lut_make_texture(device, chosen ? chosen.lut : lut_shared());
         id<MTLRenderPipelineState> pipeline = lut_make_pipeline(device, format, &error);
         @synchronized (kLutShader) {
             g_lutTexture = lutTexture;
             g_pipeline = pipeline;
-            g_pipelineFormat = format;  // also after a failure, so it is not retried on every frame
+            // Also after a failure, so it is not retried on every frame. Redone if the LUT changed meanwhile.
+            g_pipelineFormat = version == g_lutVersion ? format : MTLPixelFormatInvalid;
             g_preparing = NO;
         }
         LOG("Preview for pixel format %lu: %@", (unsigned long)format,
@@ -277,6 +290,14 @@ __attribute__((constructor)) static void indigo_lut_preview_init(void) {
             (void)note;
             atomic_store(&g_state, StateWaiting);
             lut_refresh_button();
+        }];
+        [NSNotificationCenter.defaultCenter addObserverForName:LUT_PICKED_NOTE object:nil queue:nil
+                                                    usingBlock:^(NSNotification *note) {
+            (void)note;
+            @synchronized (kLutShader) {
+                g_lutVersion++;
+                g_pipelineFormat = MTLPixelFormatInvalid;  // loaded again with the new LUT on the next frame
+            }
         }];
         LOG("Preview loaded, %@", atomic_load(&g_enabled) ? @"ON" : @"OFF");
     }
